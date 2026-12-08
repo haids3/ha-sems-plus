@@ -12,5 +12,5 @@
   "requirements": [
     "sems-plus-client @ git+https://github.com/haids3/sems-plus-client.git@fb05cc4"
   ],
-  "version": "0.2.8"
+  "version": "0.2.9"
 }

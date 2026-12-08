@@ -31,6 +31,14 @@ _MODELS = {
 }
 
 
+def _registry_kwargs(info: DeviceInfo) -> dict[str, Any]:
+    """Device info as keyword arguments for the device registry."""
+    # A dataclass from HA 2026.12, a plain dict before that
+    if (as_dict := getattr(info, "as_dict", None)) is not None:
+        return as_dict()
+    return dict(info)
+
+
 def _via_device_id(coordinator: SemsPlusStationCoordinator, parent: DeviceInfo) -> str:
     """Register the parent device, so a device can link to its registry id."""
     return (
@@ -38,7 +46,7 @@ def _via_device_id(coordinator: SemsPlusStationCoordinator, parent: DeviceInfo) 
         .async_get_or_create(
             config_entry_id=coordinator.config_entry.entry_id,
             config_subentry_id=coordinator.subentry.subentry_id,
-            **parent,
+            **_registry_kwargs(parent),
         )
         .id
     )
