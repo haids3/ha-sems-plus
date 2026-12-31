@@ -448,7 +448,8 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         # The first year with statistics; None until station info was read.
         self._first_year: int | None = None
         self._write_locks: dict[str, asyncio.Lock] = {}
-        self._setting_writes: dict[str, int] = {}
+        # Inverters whose settings were written since the running poll read them.
+        self._settings_written: set[str] = set()
 
     async def _async_update_data(self) -> StationData:
         try:
@@ -465,6 +466,9 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
                     err,
                 )
                 return self.data
+            # Too old by now to bridge a gap in the first answers after this.
+            self._held.clear()
+            self._factors.clear()
             if isinstance(err, SemsPlusRateLimitError):
                 raise UpdateFailed(
                     f"SEMS+ rate limited; retrying in {err.retry_after}s",
@@ -488,8 +492,13 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             ),
         )
         if info is not None:
-            self._first_year = info.created.year if info.created else now.year
+            if info.created is not None:
+                self._first_year = info.created.year
+            elif self._first_year is None:
+                self._first_year = now.year
 
+        for sn in {sn for _source, sn in self._factors} - devices.keys():
+            self._forget_factors(sn)
         previous = self.data
         telemetry: dict[str, dict[str, FactorValue]] = {}
         counters: dict[str, dict[str, FactorValue]] = {}
@@ -558,6 +567,9 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             and _flow_time(live) > _flow_time(flow)
         ):
             data.flow = live
+        if self.data is not None:
+            for sn in self._settings_written & self.data.settings.keys():
+                data.settings[sn] = self.data.settings[sn]
         return data
 
     def _hold[T](self, key: Hashable, value: T | None) -> T | None:
@@ -586,7 +598,7 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         return held
 
     def _forget_factors(self, sn: str) -> None:
-        """Drop an offline device's values, so none return when it does."""
+        """Drop the values of a device that is gone, so none return when it does."""
         for source in ("telemetry", "counters"):
             for factor in self._factors.pop((source, sn), ()):
                 self._held.pop((source, sn, factor), None)
@@ -981,11 +993,11 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             ]
         names = [WORK_MODE, *mode_names, "ARMFunction2", "ARMFunction4"]
         names += [f"TOU{n}" for n in range(1, slots + 1)]
-        writes = self._setting_writes.get(device.sn, 0)
+        self._settings_written.discard(device.sn)
         values = await self._async_optional(
             "remote_get", self.client.async_remote_get(device.sn, names)
         )
-        if writes != self._setting_writes.get(device.sn, 0):
+        if device.sn in self._settings_written:
             # Read before a write that has finished since, so already outdated.
             values = None
         if values := self._hold(("settings", device.sn), values or None):
@@ -1019,7 +1031,7 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             data=value,
             log=log,
         )
-        self._setting_writes[sn] = self._setting_writes.get(sn, 0) + 1
+        self._settings_written.add(sn)
         settings = self.data.settings.get(sn)
         values, _missed = self._held.get(("settings", sn), (None, 0))
         # Version 1's modes exclude each other; only a read tells the result.

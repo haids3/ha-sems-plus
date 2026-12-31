@@ -1134,22 +1134,32 @@ async def test_quick_changes_to_one_slot_all_stay(
 
 
 @pytest.mark.parametrize("allow_control", [True])
-async def test_read_from_before_a_write_is_dropped(
-    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_client: MagicMock
+@pytest.mark.parametrize(
+    "request_name",
+    [
+        pytest.param("async_remote_get", id="while-reading-settings"),
+        pytest.param("async_get_function_values", id="later-in-the-poll"),
+    ],
+)
+async def test_write_during_a_poll_is_kept(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    request_name: str,
 ) -> None:
     """A poll that read the settings before a write must not bring them back."""
     await setup_integration(hass, mock_config_entry)
     coordinator = next(iter(mock_config_entry.runtime_data.coordinators.values()))
-    original = mock_client.async_remote_get.side_effect
+    original = getattr(mock_client, request_name)
 
-    async def write_meanwhile(sn: str, names: list[str]) -> dict[str, Any]:
-        values = await original(sn, names)
+    async def write_meanwhile(*args: Any) -> Any:
+        values = await original(*args)
         await coordinator.async_write_setting(
-            sn, "TOUModeEnable", {"TOUModeEnable": 0}, {}
+            INVERTER_SN, "TOUModeEnable", {"TOUModeEnable": 0}, {}
         )
         return values
 
-    mock_client.async_remote_get.side_effect = write_meanwhile
+    setattr(mock_client, request_name, write_meanwhile)
     assert hass.states.get(TOU_MODE).state == STATE_ON
     await coordinator.async_refresh()
     await hass.async_block_till_done()

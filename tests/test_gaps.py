@@ -211,6 +211,46 @@ async def test_values_from_before_a_device_went_offline_do_not_return(
     assert hass.states.get(IMPORT_TOTAL).state == STATE_UNKNOWN
 
 
+async def test_values_from_before_an_outage_do_not_return(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    poll: Poll,
+) -> None:
+    """After hours without SEMS+, an incomplete answer must not show old values."""
+    await setup_integration(hass, mock_config_entry)
+    mock_client.async_get_devices.side_effect = ERROR
+    for _ in range(MAX_HELD_POLLS + 1):
+        await poll()
+    assert hass.states.get(IMPORT_TOTAL).state == STATE_UNAVAILABLE
+
+    mock_client.async_get_devices.side_effect = None
+    _meter_counters(mock_client, {"proPurchaseStatsTotal": None})
+    await poll()
+
+    assert hass.states.get(IMPORT_TOTAL).state == STATE_UNKNOWN
+
+
+async def test_values_from_before_a_device_was_removed_do_not_return(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    poll: Poll,
+) -> None:
+    await setup_integration(hass, mock_config_entry)
+    devices = mock_client.async_get_devices.return_value
+    mock_client.async_get_devices.return_value = [
+        d for d in devices if d.sn != METER_SN
+    ]
+    await poll()
+
+    mock_client.async_get_devices.return_value = devices
+    _meter_counters(mock_client, {"proPurchaseStatsTotal": None})
+    await poll()
+
+    assert hass.states.get(IMPORT_TOTAL).state == STATE_UNKNOWN
+
+
 @pytest.mark.parametrize(
     ("request_name", "entity_id"),
     [
@@ -267,6 +307,24 @@ async def test_lifetime_total_waits_for_the_first_year(
     await poll()
 
     assert hass.states.get(CONSUMPTION_TOTAL).state == "6000.0"
+
+
+async def test_first_year_survives_an_answer_without_it(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    poll: Poll,
+) -> None:
+    """Station info that leaves out the creation date does not shorten the sum."""
+    await setup_integration(hass, mock_config_entry)
+    before = _coordinator(mock_config_entry).data.lifetime
+    mock_client.async_get_station_info.return_value = replace(
+        mock_client.async_get_station_info.return_value, created=None
+    )
+
+    await poll()
+
+    assert _coordinator(mock_config_entry).data.lifetime == before
 
 
 async def test_failed_alarm_list_is_retried(

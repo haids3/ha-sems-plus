@@ -10,7 +10,7 @@
   "issue_tracker": "https://github.com/haids3/ha-sems-plus/issues",
   "loggers": ["aiomqtt", "sems_plus_client"],
   "requirements": [
-    "sems-plus-client @ git+https://github.com/haids3/sems-plus-client.git@2014953"
+    "sems-plus-client @ git+https://github.com/haids3/sems-plus-client.git@a8c5fd5"
   ],
   "version": "0.2.9"
 }

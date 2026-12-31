@@ -1,4 +1,4 @@
-sems-plus-client @ git+https://github.com/haids3/sems-plus-client.git@2014953
+sems-plus-client @ git+https://github.com/haids3/sems-plus-client.git@a8c5fd5
 pytest-homeassistant-custom-component==0.13.372
 syrupy
 ruff
