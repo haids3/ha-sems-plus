@@ -473,10 +473,11 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         # it has been missing.
         self._held: dict[Hashable, tuple[Any, int]] = {}
         self._factors: dict[tuple[str, str], set[str]] = {}
-        # What each counter last counted, by device serial and factor, and since
-        # when it has read 0 instead. Unlike held values, these are never shown,
-        # so they outlive outages and offline devices.
+        # What each counter last counted, by device serial and factor. Unlike
+        # held values, this is never shown, so it outlives outages and offline
+        # devices.
         self._counted: dict[tuple[str, str], Counted] = {}
+        # Since when a counter has read 0 instead, in every answer.
         self._zero_since: dict[tuple[str, str], datetime] = {}
         # The first year with statistics; None until station info was read.
         self._first_year: int | None = None
@@ -490,6 +491,7 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         except SemsPlusAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except SemsPlusError as err:
+            self._zero_since.clear()
             self._failed_polls += 1
             if self.data is not None and self._failed_polls <= MAX_HELD_POLLS:
                 _LOGGER.debug(
@@ -630,10 +632,14 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         values: dict[str, FactorValue] | None,
     ) -> dict[str, FactorValue] | None:
         """Fill in factors that SEMS+ left out of one answer, or a failed answer."""
-        if values is not None:
-            values = self._drop_false_zeros(now, sn, values)
         known = self._factors.setdefault((source, sn), set())
         known.update(values or ())
+        for factor in known:
+            if (values or {}).get(factor) is None:
+                # Only zeros in consecutive answers add up to a real one.
+                self._zero_since.pop((sn, factor), None)
+        if values is not None:
+            values = self._drop_false_zeros(now, sn, values)
         held = {
             factor: self._hold((source, sn, factor), (values or {}).get(factor))
             for factor in known
@@ -704,6 +710,7 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         for source in ("telemetry", "counters"):
             for factor in self._factors.pop((source, sn), ()):
                 self._held.pop((source, sn, factor), None)
+                self._zero_since.pop((sn, factor), None)
 
     @callback
     def async_add_live_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:

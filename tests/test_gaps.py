@@ -8,11 +8,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_mock_restore_state_shutdown_restart,
+    mock_restore_cache_with_extra_data,
+)
 from sems_plus_client import Device, SemsPlusApiError, StationStatistics
 
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
+from homeassistant.helpers.restore_state import STORAGE_KEY
 from homeassistant.util import dt as dt_util
 
 from custom_components.sems_plus.const import MAX_FALSE_ZERO, MAX_HELD_POLLS
@@ -603,6 +608,48 @@ async def test_period_counter_that_stays_zero_is_believed(
     assert hass.states.get(IMPORT_TOTAL).state == "1500.0"
 
 
+@pytest.mark.parametrize("gap", ["left-out", "failed", "offline", "outage"])
+async def test_zeros_with_a_gap_between_them_do_not_add_up(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    freezer: FrozenDateTimeFactory,
+    noon: datetime,
+    poll: Poll,
+    gap: str,
+) -> None:
+    """Only zeros in consecutive answers count towards believing one."""
+    await setup_integration(hass, mock_config_entry)
+    zero = {"proPurchaseStatsToday": 0.0}
+    _meter_counters(mock_client, zero)
+    await poll()
+    assert hass.states.get(IMPORT_TODAY).state == "3.3"
+
+    counters = mock_client.async_get_counters.side_effect
+    devices = mock_client.async_get_devices.return_value
+    if gap == "left-out":
+        _meter_counters(mock_client, {"proPurchaseStatsToday": None})
+    elif gap == "failed":
+        mock_client.async_get_counters.side_effect = ERROR
+    elif gap == "offline":
+        mock_client.async_get_devices.return_value = [
+            replace(d, status=0) if d.sn == METER_SN else d for d in devices
+        ]
+    else:
+        mock_client.async_get_devices.side_effect = ERROR
+    for minute in range(1, 36):
+        freezer.move_to(noon + timedelta(minutes=minute))
+        await poll()
+
+    mock_client.async_get_counters.side_effect = counters
+    mock_client.async_get_devices.side_effect = None
+    mock_client.async_get_devices.return_value = devices
+    freezer.move_to(noon + timedelta(minutes=36))
+    await poll()
+
+    assert hass.states.get(IMPORT_TODAY).state == STATE_UNKNOWN
+
+
 @pytest.mark.usefixtures("noon")
 async def test_false_zero_after_an_outage(
     hass: HomeAssistant,
@@ -665,3 +712,70 @@ async def test_false_zero_right_after_a_restart(
     mock_client.async_get_counters.side_effect = answers
     await poll()
     assert hass.states.get(IMPORT_TOTAL).state == "1500.0"
+
+
+async def test_what_was_counted_is_saved(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    noon: datetime,
+    poll: Poll,
+) -> None:
+    """Also when Home Assistant stops during a spell of zeros."""
+    await setup_integration(hass, mock_config_entry)
+    _meter_counters(
+        mock_client, {"proPurchaseStatsToday": 0.0, "proPurchaseStatsTotal": 0.0}
+    )
+    for _ in range(MAX_HELD_POLLS + 1):
+        await poll()
+    assert hass.states.get(IMPORT_TOTAL).state == STATE_UNKNOWN
+
+    await async_mock_restore_state_shutdown_restart(hass)
+
+    saved = {
+        stored["state"]["entity_id"]: stored["extra_data"]
+        for stored in hass_storage[STORAGE_KEY]["data"]
+    }
+    day = noon.date().isoformat()
+    assert saved[IMPORT_TODAY] == {"value": 3.3, "day": day}
+    assert saved[IMPORT_TOTAL] == {"value": 1500.0, "day": day}
+
+
+@pytest.mark.parametrize(
+    ("days_ago", "value", "today", "total"),
+    [
+        pytest.param(0, 3.3, STATE_UNKNOWN, STATE_UNKNOWN, id="same-day"),
+        pytest.param(1, 3.3, "0.0", STATE_UNKNOWN, id="next-day"),
+        pytest.param(0, None, "0.0", "0.0", id="unreadable"),
+    ],
+)
+async def test_first_zero_is_checked_against_saved_data(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    noon: datetime,
+    days_ago: int,
+    value: float | None,
+    today: str,
+    total: str,
+) -> None:
+    """After a restart only what was saved tells a false zero from a real one."""
+    saved = {
+        "value": value,
+        "day": (noon - timedelta(days=days_ago)).date().isoformat(),
+    }
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (State(entity_id, "3.3"), saved)
+            for entity_id in (IMPORT_TODAY, IMPORT_TOTAL)
+        ],
+    )
+    _meter_counters(
+        mock_client, {"proPurchaseStatsToday": 0.0, "proPurchaseStatsTotal": 0.0}
+    )
+    await setup_integration(hass, mock_config_entry)
+
+    assert hass.states.get(IMPORT_TODAY).state == today
+    assert hass.states.get(IMPORT_TOTAL).state == total

@@ -183,9 +183,9 @@ installations by deleting and re-adding the entry. Use the entity table's
   the whole reading again on each return, so a counter that falls to 0 within
   its own day, week, month or year (lifetime: ever) counts as left out. Once
   above 0 any value is taken over, so a real reset loses nothing. A period
-  counter still at 0 after `MAX_FALSE_ZERO` is believed, in case the station's
-  day does not end when Home Assistant's does. What each counter last counted is
-  restored after a restart.
+  counter that reads 0 in every answer for `MAX_FALSE_ZERO` is believed, in case
+  the station's day does not end when Home Assistant's does. What each counter
+  last counted is restored after a restart.
 - **pGrid is positive while exporting.** The client negates it so
   `PowerFlow.grid` is import-positive, as Home Assistant expects. The earlier
   API notes had this backwards; a day of 1-minute history settled it.
