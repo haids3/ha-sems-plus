@@ -21,6 +21,7 @@ from .control import (
     MODE_CONFLICTS,
     BatteryControlEntity,
     InverterControlEntity,
+    SettingWrite,
     TouSlotEntity,
     WorkModeEntity,
 )
@@ -150,32 +151,35 @@ class WorkModeSwitch(WorkModeEntity, SwitchEntity):
                         f"it cannot run with {key.replace('_', ' ')}"
                     )
         async with self._async_pending(on):
-            _func_key, name, field, log_key = _WORK_MODES[key]
-            log = {log_key: "remote_Switch_on" if on else "remote_Switch_off"}
-            if key in ("peak_shaving", "delayed_charge"):
-                slot = self._demand_slot(peak_shaving=key == "peak_shaving")
-                await self._async_write_setting(
-                    slot.name,
-                    slot.toggle_data(on, peak_shaving=key == "peak_shaving"),
-                    log,
+            await self._async_write_built(lambda: self._writes(on))
+
+    def _writes(self, on: bool) -> list[SettingWrite]:
+        """The writes that switch the mode, from the settings as they are now."""
+        key = self._attr_translation_key
+        _func_key, name, field, log_key = _WORK_MODES[key]
+        log = {log_key: "remote_Switch_on" if on else "remote_Switch_off"}
+        if key in ("peak_shaving", "delayed_charge"):
+            peak_shaving = key == "peak_shaving"
+            slot = self._demand_slot(peak_shaving=peak_shaving)
+            writes = [(slot.name, slot.toggle_data(on, peak_shaving=peak_shaving), log)]
+            if not peak_shaving:
+                writes.append(
+                    (DELAYED_CHARGE_ENABLE, {DELAYED_CHARGE_ENABLE: int(on)}, log)
                 )
-                if key == "delayed_charge":
-                    await self._async_write_setting(
-                        DELAYED_CHARGE_ENABLE, {DELAYED_CHARGE_ENABLE: int(on)}, log
-                    )
-                return
-            assert name is not None and field is not None
-            value = {field: int(on)}
-            if (
-                key == "off_grid_mode"
-                and not on
-                and settings is not None
-                and settings.features is not None
-                and settings.features.auto_off_grid
-            ):
-                # Firmware that can leave the grid on its own needs that off too.
-                value["AutoOffGridModeEnable"] = 0
-            await self._async_write_setting(name, value, log)
+            return writes
+        assert name is not None and field is not None
+        value = {field: int(on)}
+        settings = self._settings
+        if (
+            key == "off_grid_mode"
+            and not on
+            and settings is not None
+            and settings.features is not None
+            and settings.features.auto_off_grid
+        ):
+            # Firmware that can leave the grid on its own needs that off too.
+            value["AutoOffGridModeEnable"] = 0
+        return [(name, value, log)]
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._async_set(True)

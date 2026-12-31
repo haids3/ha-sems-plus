@@ -480,6 +480,8 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
 
     async def _async_fetch(self) -> StationData:
         now = dt_util.now()
+        # Only writes made from here on can be newer than what this poll reads.
+        self._settings_written.clear()
         devices = {
             device.sn: device
             for device in await self.client.async_get_devices(self.station_id)

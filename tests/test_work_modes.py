@@ -31,6 +31,7 @@ from homeassistant.const import (
     SERVICE_TURN_ON,
     STATE_OFF,
     STATE_ON,
+    STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     EntityCategory,
 )
@@ -1165,3 +1166,63 @@ async def test_write_during_a_poll_is_kept(
     await hass.async_block_till_done()
 
     assert hass.states.get(TOU_MODE).state == STATE_OFF
+
+
+@pytest.mark.parametrize("allow_control", [True])
+async def test_written_settings_are_not_shown_for_ever(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_client: MagicMock
+) -> None:
+    """A write does not keep settings alive that SEMS+ no longer answers for."""
+    await setup_integration(hass, mock_config_entry)
+    coordinator = next(iter(mock_config_entry.runtime_data.coordinators.values()))
+    await coordinator.async_write_setting(
+        INVERTER_SN, "TOUModeEnable", {"TOUModeEnable": 0}, {}
+    )
+    # Its settings are no longer read, as when station info stays away.
+    mock_client.async_get_devices.return_value = [
+        replace(d, device_type="INVERTER") if d.sn == INVERTER_SN else d
+        for d in mock_client.async_get_devices.return_value
+    ]
+    mock_client.async_get_station_info.return_value = replace(
+        mock_client.async_get_station_info.return_value, battery_capacity_kwh=None
+    )
+
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(TOU_MODE).state == STATE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("allow_control", [True])
+async def test_queued_mode_switch_uses_the_latest_slot(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_client: MagicMock
+) -> None:
+    """Changing the reserve sets every day; the switch must not undo that."""
+    original = mock_client.async_remote_get.side_effect
+
+    async def remote_get(sn: str, names: list[str]) -> dict[str, Any]:
+        values = await original(sn, names)
+        name = "DemandOrDelayed1"
+        values[name] = {**values[name], "DemandOrDelayedWeek1": [1, 2]}
+        return values
+
+    mock_client.async_remote_get.side_effect = remote_get
+    await setup_integration(hass, mock_config_entry)
+    writes = _slow_device(mock_client)
+
+    await asyncio.gather(
+        hass.services.async_call(
+            NUMBER_DOMAIN,
+            SERVICE_SET_VALUE,
+            {ATTR_ENTITY_ID: f"number.{PREFIX}_peak_shaving_soc", ATTR_VALUE: 30},
+            blocking=True,
+        ),
+        hass.services.async_call(
+            SWITCH_DOMAIN,
+            SERVICE_TURN_OFF,
+            {ATTR_ENTITY_ID: f"switch.{PREFIX}_peak_shaving"},
+            blocking=True,
+        ),
+    )
+
+    assert [w["data"]["DemandOrDelayedWeek1"] for w in writes] == [ALL_DAYS, ALL_DAYS]
