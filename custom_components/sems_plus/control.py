@@ -81,8 +81,19 @@ class InverterSettingEntity(SemsPlusEntity):
     async def _async_write_setting(
         self, name: str, value: dict[str, Any], log: dict[str, Any]
     ) -> None:
+        await self._async_write_built(lambda: (name, value, log))
+
+    async def _async_write_built(
+        self, build: Callable[[], tuple[str, dict[str, Any], dict[str, Any]]]
+    ) -> None:
+        """Write the setting, data and log that `build` returns.
+
+        A slot is written whole, so `build` runs once the writes before it are
+        done; from an older copy it would undo what they changed.
+        """
         with _write_errors():
-            await self.coordinator.async_write_setting(self._sn, name, value, log)
+            async with self.coordinator.write_lock(self._sn):
+                await self.coordinator.async_write_setting(self._sn, *build())
         await self._async_refresh_after_write()
 
 
@@ -118,16 +129,18 @@ class WorkModeEntity(InverterSettingEntity):
         return slot
 
     async def _async_write_peak_shaving(self, **changes: Any) -> None:
-        slot = replace(self._demand_slot(True), **changes)
-        await self._async_write_setting(
-            slot.name, slot.peak_shaving_data(), slot.peak_shaving_log()
-        )
+        def build() -> tuple[str, dict[str, Any], dict[str, Any]]:
+            slot = replace(self._demand_slot(True), **changes)
+            return slot.name, slot.peak_shaving_data(), slot.peak_shaving_log()
+
+        await self._async_write_built(build)
 
     async def _async_write_delayed_charge(self, **changes: Any) -> None:
-        slot = replace(self._demand_slot(False), **changes)
-        await self._async_write_setting(
-            slot.name, slot.delayed_charge_data(), slot.delayed_charge_log()
-        )
+        def build() -> tuple[str, dict[str, Any], dict[str, Any]]:
+            slot = replace(self._demand_slot(False), **changes)
+            return slot.name, slot.delayed_charge_data(), slot.delayed_charge_log()
+
+        await self._async_write_built(build)
 
 
 class TouSlotEntity(InverterSettingEntity):
@@ -165,15 +178,16 @@ class TouSlotEntity(InverterSettingEntity):
         return super().available and self._slot is not None
 
     async def _async_change_slot(self, change: Callable[[TouSlot], TouSlot]) -> None:
-        if (slot := self._slot) is None:
-            raise HomeAssistantError("This TOU slot is no longer available")
-        try:
-            slot = change(slot)
-        except ValueError as err:
-            raise HomeAssistantError(str(err)) from err
-        await self._async_write_setting(
-            f"TOU{slot.index}", slot.to_api(), slot.audit_log()
-        )
+        def build() -> tuple[str, dict[str, Any], dict[str, Any]]:
+            if (slot := self._slot) is None:
+                raise HomeAssistantError("This TOU slot is no longer available")
+            try:
+                slot = change(slot)
+            except ValueError as err:
+                raise HomeAssistantError(str(err)) from err
+            return f"TOU{slot.index}", slot.to_api(), slot.audit_log()
+
+        await self._async_write_built(build)
 
     async def _async_write_slot(self, **changes: Any) -> None:
         await self._async_change_slot(lambda slot: replace(slot, **changes))

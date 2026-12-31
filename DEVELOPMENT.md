@@ -107,7 +107,9 @@ the API into HTTP 429.
 - **A control shows the value being written** until the read after the write
   (`SemsPlusEntity._async_pending`, `shows_pending`). Writes wait for the
   device (6–30 s on hardware), and meanwhile the frontend would flip the
-  toggle back. The refresh runs once, after all of an action's writes, so a
+  toggle back. Writes to one inverter queue behind each other, and a slot is
+  built once it is its turn, from what the write before it left: a slot is
+  written whole, so an older copy would undo it. The refresh runs once, after all of an action's writes, so a
   read that lands mid-write cannot clear the value; a failed write drops it.
 - **Device status uses the web's labels** (5 running, 4 shutdown, 1 online, ...)
   and is a main sensor on inverters, diagnostic elsewhere. **Grid status** is
@@ -167,6 +169,11 @@ installations by deleting and re-adding the entry. Use the entity table's
   that includes it) can drop by a few percent and recover; seen on three
   stations, up to ~25 dips in 3 days. Station energy sensors hold the highest
   value seen that day (lifetime: ever); the hold starts over when HA restarts.
+  "That day" is the day the statistics were asked for, not the clock's: a poll
+  that starts before midnight can end after it.
+- **Values go missing for a poll.** SEMS+ leaves out single factors, or fails
+  one request of a poll. The last value is kept for `MAX_HELD_POLLS` polls, as
+  after a failed poll; a value still missing then is unknown.
 - **pGrid is positive while exporting.** The client negates it so
   `PowerFlow.grid` is import-positive, as Home Assistant expects. The earlier
   API notes had this backwards; a day of 1-minute history settled it.
@@ -236,7 +243,6 @@ aiohttp 3.14.
 - **Not yet exercised on hardware:** every other write: run/stop,
   start/shutdown, restart, export limit, work modes, the other TOU slot fields
   and immediate charging. The request shapes match the web capture.
-- **Not covered by a test:** the midnight counter hold.
 - **Not seen live:** work-mode version 1 (built from the web JS and synthetic
   fixtures only).
 - **Not done yet:** green mode and auto off-grid (both decoded in the API

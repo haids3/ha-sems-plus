@@ -31,7 +31,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
-from homeassistant.util import dt as dt_util
 
 from . import SemsPlusConfigEntry
 from .const import DEVICE_STATUS, DEVICE_STATUS_OFFLINE, DOMAIN, STATION_STATUS
@@ -599,8 +598,9 @@ class StationSensor(SemsPlusEntity, SensorEntity):
             value, (int, float)
         ):
             return value
-        # The coordinator asks SEMS+ for today by this same date.
-        day = dt_util.now().date() if hold == "day" else None
+        # The statistics' own day: a poll that starts before midnight can end
+        # after it, and must not count as the new day's highest.
+        day = self.coordinator.data.today_date if hold == "day" else None
         if (
             self._highest is not None
             and self._highest_day == day

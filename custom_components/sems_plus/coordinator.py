@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, timedelta
 import logging
@@ -343,6 +344,8 @@ class StationData:
     lifetime: dict[str, float]
     alarm_counts: AlarmCounts | None
     alarms: list[Alarm]
+    # The day `today` is about; around midnight not the clock's day.
+    today_date: date | None = None
     battery_systems: dict[str, BatteryControls] = field(default_factory=dict)
     # Inverter controls by device serial, then control name (`RUN_STOP`, ...).
     controls: dict[str, dict[str, ControlFunction]] = field(default_factory=dict)
@@ -438,6 +441,14 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         self._force_upgrades: dict[str, _Cached[ForceUpgradeStatus]] = {}
         self._failed_polls = 0
         self._optional_failures: dict[str, int] = {}
+        # The last value of what may briefly go missing, and for how many polls
+        # it has been missing.
+        self._held: dict[Hashable, tuple[Any, int]] = {}
+        self._factors: dict[tuple[str, str], set[str]] = {}
+        # The first year with statistics; None until station info was read.
+        self._first_year: int | None = None
+        self._write_locks: dict[str, asyncio.Lock] = {}
+        self._setting_writes: dict[str, int] = {}
 
     async def _async_update_data(self) -> StationData:
         try:
@@ -470,16 +481,14 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             for device in await self.client.async_get_devices(self.station_id)
         }
         flow = await self.client.async_get_power_flow(self.station_id)
-        # A pushed flow is seconds old; the polled one up to a minute.
-        if (
-            self.data is not None
-            and (live := self.data.flow) is not None
-            and _flow_time(live) > _flow_time(flow)
-        ):
-            flow = live
-        info = await self._async_optional(
-            "station_info", self.client.async_get_station_info(self.station_id)
+        info = self._hold(
+            "station_info",
+            await self._async_optional(
+                "station_info", self.client.async_get_station_info(self.station_id)
+            ),
         )
+        if info is not None:
+            self._first_year = info.created.year if info.created else now.year
 
         previous = self.data
         telemetry: dict[str, dict[str, FactorValue]] = {}
@@ -490,24 +499,24 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
                 device.device_type == DeviceType.DONGLE
                 or device.status in DEVICE_STATUS_OFFLINE
             ):
+                self._forget_factors(device.sn)
                 continue
-            if (
-                values := await self._async_optional(
-                    "telemetry",
-                    self.client.async_get_telemetry(self.station_id, device),
-                )
-            ) is not None:
-                telemetry[device.sn] = values
-            if (
-                values := await self._async_optional(
-                    "counters", self.client.async_get_counters(self.station_id, device)
-                )
-            ) is not None:
-                counters[device.sn] = self._hold_at_midnight(
+            values = await self._async_optional(
+                "telemetry", self.client.async_get_telemetry(self.station_id, device)
+            )
+            if (held := self._hold_factors("telemetry", device.sn, values)) is not None:
+                telemetry[device.sn] = held
+            values = await self._async_optional(
+                "counters", self.client.async_get_counters(self.station_id, device)
+            )
+            if values is not None:
+                values = self._hold_at_midnight(
                     now,
                     values,
                     previous.counters.get(device.sn) if previous else None,
                 )
+            if (held := self._hold_factors("counters", device.sn, values)) is not None:
+                counters[device.sn] = held
 
         data = StationData(
             info=info,
@@ -516,10 +525,11 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             telemetry=telemetry,
             counters=counters,
             today=await self._async_today(now),
-            lifetime=await self._async_lifetime(now, info),
+            lifetime=await self._async_lifetime(now),
             alarm_counts=None,
             alarms=[],
         )
+        data.today_date = self._today.fetched.date() if self._today else None
         data.alarm_counts, data.alarms = await self._async_alarms(now)
         if info is not None:
             self._remote_allowed = info.can_control
@@ -540,7 +550,46 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         elif self._remote_read_allowed:
             await self._async_export_limits(now, data)
         self._update_device_registry(data)
+        # A pushed flow is seconds old; the polled one up to a minute. Compared
+        # last, as pushes keep arriving while the requests above run.
+        if (
+            self.data is not None
+            and (live := self.data.flow) is not None
+            and _flow_time(live) > _flow_time(flow)
+        ):
+            data.flow = live
         return data
+
+    def _hold[T](self, key: Hashable, value: T | None) -> T | None:
+        """`value`, or while SEMS+ leaves it out the last one, for a few polls."""
+        if value is not None:
+            self._held[key] = (value, 0)
+            return value
+        last, missed = self._held.pop(key, (None, 0))
+        if last is None or missed >= MAX_HELD_POLLS:
+            return None
+        self._held[key] = (last, missed + 1)
+        return last
+
+    def _hold_factors(
+        self, source: str, sn: str, values: dict[str, FactorValue] | None
+    ) -> dict[str, FactorValue] | None:
+        """Fill in factors that SEMS+ left out of one answer, or a failed answer."""
+        known = self._factors.setdefault((source, sn), set())
+        known.update(values or ())
+        held = {
+            factor: self._hold((source, sn, factor), (values or {}).get(factor))
+            for factor in known
+        }
+        if values is None and all(value is None for value in held.values()):
+            return None
+        return held
+
+    def _forget_factors(self, sn: str) -> None:
+        """Drop an offline device's values, so none return when it does."""
+        for source in ("telemetry", "counters"):
+            for factor in self._factors.pop((source, sn), ()):
+                self._held.pop((source, sn, factor), None)
 
     @callback
     def async_add_live_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
@@ -715,17 +764,17 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         self._today = _Cached(today, now)
         return today
 
-    async def _async_lifetime(
-        self, now: datetime, info: StationInfo | None
-    ) -> dict[str, float]:
+    async def _async_lifetime(self, now: datetime) -> dict[str, float]:
         """Sum each year's statistics since the station was created.
 
         A statistics range spanning several years comes back as all zeros, so
         every year is its own request. Past years are cached for a day.
         """
-        first_year = info.created.year if info and info.created else now.year
+        if self._first_year is None:
+            # Starting at a later year would look like a jump once it is known.
+            return {}
         lifetime: dict[str, float] = {}
-        for year in range(first_year, now.year + 1):
+        for year in range(self._first_year, now.year + 1):
             if (totals := await self._async_year(now, year)) is None:
                 # A partial sum would make a total_increasing sensor drop.
                 return self._lifetime.value if self._lifetime else {}
@@ -758,8 +807,11 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
     async def _async_alarms(
         self, now: datetime
     ) -> tuple[AlarmCounts | None, list[Alarm]]:
-        counts = await self._async_optional(
-            "alarm_counts", self.client.async_get_alarm_counts(self.station_id)
+        counts = self._hold(
+            "alarm_counts",
+            await self._async_optional(
+                "alarm_counts", self.client.async_get_alarm_counts(self.station_id)
+            ),
         )
         cached = self._alarms
         # Recovered alarms are history, so the list is only re-read when the
@@ -770,12 +822,12 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             and now - cached.fetched < ALARM_LIST_REFRESH
         ):
             return counts, cached.value
-        self._alarm_counts = counts
         alarms = await self._async_optional(
             "alarms", self.client.async_get_alarms(self.station_id)
         )
         if alarms is None:
             return counts, cached.value if cached else []
+        self._alarm_counts = counts
         self._alarms = _Cached(alarms, now)
         return counts, alarms
 
@@ -929,10 +981,14 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             ]
         names = [WORK_MODE, *mode_names, "ARMFunction2", "ARMFunction4"]
         names += [f"TOU{n}" for n in range(1, slots + 1)]
+        writes = self._setting_writes.get(device.sn, 0)
         values = await self._async_optional(
             "remote_get", self.client.async_remote_get(device.sn, names)
         )
-        if values:
+        if writes != self._setting_writes.get(device.sn, 0):
+            # Read before a write that has finished since, so already outdated.
+            values = None
+        if values := self._hold(("settings", device.sn), values or None):
             data.settings[device.sn] = InverterSettings.from_values(
                 values,
                 slots,
@@ -940,10 +996,21 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
                 visible_modes=visible.value if visible else None,
             )
 
+    def write_lock(self, sn: str) -> asyncio.Lock:
+        """Serialises the writes to one inverter.
+
+        A setting is written whole, so a change is also built under the lock,
+        from what the write before it left.
+        """
+        return self._write_locks.setdefault(sn, asyncio.Lock())
+
     async def async_write_setting(
         self, sn: str, name: str, value: dict[str, Any], log: dict[str, Any]
     ) -> None:
-        """Write one named setting; the caller refreshes once its writes are done."""
+        """Write one named setting, holding `write_lock`.
+
+        The caller refreshes once its writes are done.
+        """
         await self.client.async_remote_set(
             station_id=self.station_id,
             sn=sn,
@@ -951,6 +1018,20 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             name=name,
             data=value,
             log=log,
+        )
+        self._setting_writes[sn] = self._setting_writes.get(sn, 0) + 1
+        settings = self.data.settings.get(sn)
+        values, _missed = self._held.get(("settings", sn), (None, 0))
+        # Version 1's modes exclude each other; only a read tells the result.
+        if settings is None or values is None or settings.v1:
+            return
+        values = {**values, name: {**values.get(name, {}), **value}}
+        self._held[("settings", sn)] = (values, 0)
+        self.data.settings[sn] = InverterSettings.from_values(
+            values,
+            _WORK_MODE_SLOTS[settings.version],
+            version=settings.version,
+            visible_modes=settings.visible_modes,
         )
 
     async def async_write(
@@ -962,11 +1043,12 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         log: dict[str, Any],
     ) -> None:
         """Write one control value; the caller refreshes once its writes are done."""
-        await self.client.async_set_function_values(
-            station_id=self.station_id,
-            sn=sn,
-            device_name=device_name,
-            values={function.address: value},
-            functions={function.address: function.id},
-            log=log,
-        )
+        async with self.write_lock(sn):
+            await self.client.async_set_function_values(
+                station_id=self.station_id,
+                sn=sn,
+                device_name=device_name,
+                values={function.address: value},
+                functions={function.address: function.id},
+                log=log,
+            )

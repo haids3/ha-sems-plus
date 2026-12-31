@@ -1077,3 +1077,81 @@ async def test_failed_write_drops_the_pending_value(
         await hass.services.async_call(domain, service, data, blocking=True)
 
     assert hass.states.get(entity_id).state == read
+
+
+def _slow_device(mock_client: MagicMock) -> list[dict[str, Any]]:
+    """SEMS+ with a device that takes a moment, and refuses writes at once."""
+    writes: list[dict[str, Any]] = []
+    busy = False
+    original = mock_client.async_remote_get.side_effect
+
+    async def remote_get(sn: str, names: list[str]) -> dict[str, Any]:
+        values = await original(sn, names)
+        for write in writes:
+            values[write["name"]] = {**values[write["name"]], **write["data"]}
+        return values
+
+    async def remote_set(**kwargs: Any) -> None:
+        nonlocal busy
+        if busy:
+            raise SemsPlusCommandError("P0215", "failed")
+        busy = True
+        await asyncio.sleep(0.01)
+        busy = False
+        writes.append(kwargs)
+
+    mock_client.async_remote_get.side_effect = remote_get
+    mock_client.async_remote_set.side_effect = remote_set
+    return writes
+
+
+@pytest.mark.parametrize("allow_control", [True])
+async def test_quick_changes_to_one_slot_all_stay(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_client: MagicMock
+) -> None:
+    """A slot is written whole, so a change must build on the one before it."""
+    await setup_integration(hass, mock_config_entry)
+    writes = _slow_device(mock_client)
+
+    await asyncio.gather(
+        hass.services.async_call(
+            NUMBER_DOMAIN,
+            SERVICE_SET_VALUE,
+            {ATTR_ENTITY_ID: f"number.{PREFIX}_tou_slot_1_power", ATTR_VALUE: 40},
+            blocking=True,
+        ),
+        hass.services.async_call(
+            TIME_DOMAIN,
+            SERVICE_SET_TIME,
+            {ATTR_ENTITY_ID: f"time.{PREFIX}_tou_slot_1_start", ATTR_TIME: "11:30"},
+            blocking=True,
+        ),
+    )
+
+    assert len(writes) == 2
+    assert writes[-1]["data"]["ChargeDischargePW1"] == -400
+    assert writes[-1]["data"]["TOUStart1"] == "11:30"
+
+
+@pytest.mark.parametrize("allow_control", [True])
+async def test_read_from_before_a_write_is_dropped(
+    hass: HomeAssistant, mock_config_entry: MockConfigEntry, mock_client: MagicMock
+) -> None:
+    """A poll that read the settings before a write must not bring them back."""
+    await setup_integration(hass, mock_config_entry)
+    coordinator = next(iter(mock_config_entry.runtime_data.coordinators.values()))
+    original = mock_client.async_remote_get.side_effect
+
+    async def write_meanwhile(sn: str, names: list[str]) -> dict[str, Any]:
+        values = await original(sn, names)
+        await coordinator.async_write_setting(
+            sn, "TOUModeEnable", {"TOUModeEnable": 0}, {}
+        )
+        return values
+
+    mock_client.async_remote_get.side_effect = write_meanwhile
+    assert hass.states.get(TOU_MODE).state == STATE_ON
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(TOU_MODE).state == STATE_OFF
