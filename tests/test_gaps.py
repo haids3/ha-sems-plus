@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,11 +15,11 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from custom_components.sems_plus.const import MAX_HELD_POLLS
+from custom_components.sems_plus.const import MAX_FALSE_ZERO, MAX_HELD_POLLS
 from custom_components.sems_plus.coordinator import SemsPlusStationCoordinator
 
 from . import setup_integration
-from .conftest import METER_SN
+from .conftest import INVERTER_SN, METER_SN, RACK_SN
 
 CONSUMPTION_TODAY = "sensor.sems_plus_test_consumption_today"
 CONSUMPTION_TOTAL = "sensor.sems_plus_test_consumption_total"
@@ -48,15 +48,20 @@ async def poll(
     return _poll
 
 
+def _answer(request: AsyncMock, sn: str, changes: dict[str, float | None]) -> None:
+    """Change what SEMS+ answers for one device from now on."""
+    original = request.side_effect
+
+    async def answer(station_id: str, device: Device) -> dict[str, Any]:
+        values = await original(station_id, device)
+        return {**values, **changes} if device.sn == sn else values
+
+    request.side_effect = answer
+
+
 def _meter_counters(mock_client: MagicMock, changes: dict[str, float | None]) -> None:
     """Change what SEMS+ answers for the meter's counters from now on."""
-    original = mock_client.async_get_counters.side_effect
-
-    async def counters(station_id: str, device: Device) -> dict[str, Any]:
-        values = await original(station_id, device)
-        return {**values, **changes} if device.sn == METER_SN else values
-
-    mock_client.async_get_counters.side_effect = counters
+    _answer(mock_client.async_get_counters, METER_SN, changes)
 
 
 async def test_poll_across_midnight_does_not_hold_yesterdays_total(
@@ -369,3 +374,294 @@ async def test_push_during_a_poll_is_kept(
     await poll()
 
     assert hass.states.get("sensor.sems_plus_test_grid_power").state == "2.5"
+
+
+@pytest.fixture
+def noon(freezer: FrozenDateTimeFactory) -> datetime:
+    """Midday, well away from any counter's reset."""
+    noon = dt_util.start_of_local_day() + timedelta(hours=12)
+    freezer.move_to(noon)
+    return noon
+
+
+@pytest.mark.parametrize(
+    ("request_name", "sn", "factor", "entity"),
+    [
+        (
+            "async_get_counters",
+            METER_SN,
+            "proPurchaseStatsTotal",
+            "meter_1_import_total",
+        ),
+        ("async_get_counters", METER_SN, "proGridStatsTotal", "meter_1_export_total"),
+        (
+            "async_get_counters",
+            METER_SN,
+            "proPurchaseStatsToday",
+            "meter_1_import_today",
+        ),
+        ("async_get_counters", METER_SN, "proGridStatsToday", "meter_1_export_today"),
+        (
+            "async_get_counters",
+            INVERTER_SN,
+            "proPvStatsTotal",
+            "all_in_one_1_pv_energy_total",
+        ),
+        (
+            "async_get_counters",
+            INVERTER_SN,
+            "proPvStatsWeek",
+            "all_in_one_1_pv_energy_week",
+        ),
+        (
+            "async_get_counters",
+            INVERTER_SN,
+            "proPvStatsMonth",
+            "all_in_one_1_pv_energy_month",
+        ),
+        (
+            "async_get_counters",
+            INVERTER_SN,
+            "proPvStatsYear",
+            "all_in_one_1_pv_energy_year",
+        ),
+        (
+            "async_get_counters",
+            RACK_SN,
+            "proCharStatsTotal",
+            "battery_rack_1_battery_charge_total",
+        ),
+        (
+            "async_get_counters",
+            RACK_SN,
+            "proDischarStatsTotal",
+            "battery_rack_1_battery_discharge_total",
+        ),
+        ("async_get_telemetry", INVERTER_SN, "hTotal", "all_in_one_1_total_hours"),
+    ],
+)
+@pytest.mark.usefixtures("noon")
+async def test_false_zero_is_held_like_a_missing_value(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    poll: Poll,
+    request_name: str,
+    sn: str,
+    factor: str,
+    entity: str,
+) -> None:
+    """A counter that falls to 0 within its period never reads 0."""
+    await setup_integration(hass, mock_config_entry)
+    entity_id = f"sensor.sems_plus_test_{entity}"
+    before = hass.states.get(entity_id).state
+    assert float(before) > 0
+    request = getattr(mock_client, request_name)
+    answers = request.side_effect
+
+    _answer(request, sn, {factor: 0.0})
+    states = []
+    for _ in range(MAX_HELD_POLLS + 1):
+        await poll()
+        states.append(hass.states.get(entity_id).state)
+    assert states == [before] * MAX_HELD_POLLS + [STATE_UNKNOWN]
+
+    request.side_effect = answers
+    await poll()
+    assert hass.states.get(entity_id).state == before
+
+
+async def test_evening_of_mixed_zeros_and_gaps(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    freezer: FrozenDateTimeFactory,
+    noon: datetime,
+    poll: Poll,
+) -> None:
+    """Zeros, gaps and good answers in turn, the counters not always together."""
+    await setup_integration(hass, mock_config_entry)
+    answers = mock_client.async_get_counters.side_effect
+    today: list[str] = []
+    total: list[str] = []
+    for minute, (day, lifetime) in enumerate(
+        [
+            (0.0, 0.0),
+            (3.3, 1500.0),
+            (0.0, 1500.0),
+            (0.0, 0.0),
+            (None, 0.0),
+            (3.4, 1500.1),
+            *[(0.0, 0.0)] * 7,
+            (0.0, 1500.2),
+            (3.5, 1500.2),
+        ],
+        start=1,
+    ):
+        mock_client.async_get_counters.side_effect = answers
+        _meter_counters(
+            mock_client,
+            {"proPurchaseStatsToday": day, "proPurchaseStatsTotal": lifetime},
+        )
+        freezer.move_to(noon + timedelta(minutes=minute))
+        await poll()
+        today.append(hass.states.get(IMPORT_TODAY).state)
+        total.append(hass.states.get(IMPORT_TOTAL).state)
+
+    assert today == [
+        *["3.3"] * 5,
+        *["3.4"] * (1 + MAX_HELD_POLLS),
+        *[STATE_UNKNOWN] * 4,
+        "3.5",
+    ]
+    assert total == [
+        *["1500.0"] * 5,
+        *["1500.1"] * (1 + MAX_HELD_POLLS),
+        *[STATE_UNKNOWN] * 3,
+        *["1500.2"] * 2,
+    ]
+
+
+async def test_new_meter_starts_at_zero(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    poll: Poll,
+) -> None:
+    answers = mock_client.async_get_counters.side_effect
+    _meter_counters(mock_client, {"proPurchaseStatsTotal": 0.0})
+    await setup_integration(hass, mock_config_entry)
+    await poll()
+    assert hass.states.get(IMPORT_TOTAL).state == "0.0"
+
+    mock_client.async_get_counters.side_effect = answers
+    _meter_counters(mock_client, {"proPurchaseStatsTotal": 0.1})
+    await poll()
+    assert hass.states.get(IMPORT_TOTAL).state == "0.1"
+
+
+async def test_reset_meter_counts_from_its_first_value(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    poll: Poll,
+) -> None:
+    await setup_integration(hass, mock_config_entry)
+    _meter_counters(mock_client, {"proPurchaseStatsTotal": 0.0})
+    for _ in range(MAX_HELD_POLLS + 1):
+        await poll()
+    _meter_counters(mock_client, {"proPurchaseStatsTotal": 0.2})
+    await poll()
+
+    assert hass.states.get(IMPORT_TOTAL).state == "0.2"
+
+
+async def test_counter_still_zero_the_next_day_after_a_late_rollover(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    freezer: FrozenDateTimeFactory,
+    poll: Poll,
+) -> None:
+    """Yesterday's total served past the hold does not block today's 0."""
+    midnight = dt_util.start_of_local_day() + timedelta(days=1)
+    freezer.move_to(midnight - timedelta(minutes=10))
+    await setup_integration(hass, mock_config_entry)
+    freezer.move_to(midnight + timedelta(minutes=25))
+    await poll()
+    assert hass.states.get(IMPORT_TODAY).state == "3.3"
+
+    _meter_counters(mock_client, {"proPurchaseStatsToday": 0.0})
+    freezer.move_to(midnight + timedelta(minutes=26))
+    await poll()
+
+    assert hass.states.get(IMPORT_TODAY).state == "0.0"
+
+
+async def test_period_counter_that_stays_zero_is_believed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    freezer: FrozenDateTimeFactory,
+    noon: datetime,
+    poll: Poll,
+) -> None:
+    """A station in another time zone starts its day at our noon."""
+    await setup_integration(hass, mock_config_entry)
+    _meter_counters(
+        mock_client, {"proPurchaseStatsToday": 0.0, "proPurchaseStatsTotal": 0.0}
+    )
+    await poll()
+    assert hass.states.get(IMPORT_TODAY).state == "3.3"
+
+    freezer.move_to(noon + MAX_FALSE_ZERO)
+    await poll()
+    await poll()
+
+    assert hass.states.get(IMPORT_TODAY).state == "0.0"
+    # A lifetime total has no period to end.
+    assert hass.states.get(IMPORT_TOTAL).state == "1500.0"
+
+
+@pytest.mark.usefixtures("noon")
+async def test_false_zero_after_an_outage(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    poll: Poll,
+) -> None:
+    await setup_integration(hass, mock_config_entry)
+    mock_client.async_get_devices.side_effect = ERROR
+    for _ in range(MAX_HELD_POLLS + 1):
+        await poll()
+
+    mock_client.async_get_devices.side_effect = None
+    _meter_counters(
+        mock_client, {"proPurchaseStatsToday": 0.0, "proPurchaseStatsTotal": 0.0}
+    )
+    await poll()
+
+    assert hass.states.get(IMPORT_TODAY).state == STATE_UNKNOWN
+    assert hass.states.get(IMPORT_TOTAL).state == STATE_UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("days", "today"),
+    [pytest.param(0, STATE_UNKNOWN, id="same-day"), pytest.param(1, "0.0", id="next")],
+)
+async def test_false_zero_right_after_a_restart(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+    freezer: FrozenDateTimeFactory,
+    noon: datetime,
+    poll: Poll,
+    days: int,
+    today: str,
+) -> None:
+    """The first answer is checked against what was counted before."""
+    await setup_integration(hass, mock_config_entry)
+    answers = mock_client.async_get_counters.side_effect
+    _meter_counters(
+        mock_client, {"proPurchaseStatsToday": 0.0, "proPurchaseStatsTotal": 0.0}
+    )
+    states: list[str] = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda event: (
+            states.append(event.data["new_state"].state)
+            if event.data["entity_id"] == IMPORT_TOTAL and event.data["new_state"]
+            else None
+        ),
+    )
+    freezer.move_to(noon + timedelta(days=days))
+    assert await hass.config_entries.async_reload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert hass.states.get(IMPORT_TODAY).state == today
+    assert hass.states.get(IMPORT_TOTAL).state == STATE_UNKNOWN
+    assert "0.0" not in states
+
+    mock_client.async_get_counters.side_effect = answers
+    await poll()
+    assert hass.states.get(IMPORT_TOTAL).state == "1500.0"

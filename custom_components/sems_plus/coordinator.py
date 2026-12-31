@@ -61,6 +61,7 @@ from .const import (
     DOMAIN,
     FIRMWARE_UPDATE_REFRESH,
     LIFETIME_STATISTICS_REFRESH,
+    MAX_FALSE_ZERO,
     MAX_HELD_POLLS,
     OPTIONAL_FAILURES_BEFORE_WARNING,
     PAST_YEAR_REFRESH,
@@ -320,6 +321,33 @@ def _flow_time(flow: PowerFlow) -> str:
 # Counter factors that reset each period. Around midnight SEMS+ keeps serving
 # the previous period for several minutes after the reset, so they are held.
 _PERIOD_SUFFIXES = ("Today", "Week", "Month", "Year")
+# Counter factors that never reset (`proPurchaseStatsTotal`, `hTotal`).
+_LIFETIME_SUFFIX = "Total"
+
+
+def is_counter_factor(factor: str) -> bool:
+    """Whether a factor only grows, until its period ends if it has one."""
+    return factor.endswith((*_PERIOD_SUFFIXES, _LIFETIME_SUFFIX))
+
+
+def _same_period(factor: str, first: date, second: date) -> bool:
+    """Whether a counter factor runs on from one day to the other."""
+    if factor.endswith("Today"):
+        return first == second
+    if factor.endswith("Week"):
+        return first.isocalendar()[:2] == second.isocalendar()[:2]
+    if factor.endswith("Month"):
+        return (first.year, first.month) == (second.year, second.month)
+    if factor.endswith("Year"):
+        return first.year == second.year
+    return True
+
+
+class Counted(NamedTuple):
+    """The last value above 0 of a counter, and the day it was first seen."""
+
+    value: float
+    day: date
 
 
 @dataclass(slots=True)
@@ -445,6 +473,11 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         # it has been missing.
         self._held: dict[Hashable, tuple[Any, int]] = {}
         self._factors: dict[tuple[str, str], set[str]] = {}
+        # What each counter last counted, by device serial and factor, and since
+        # when it has read 0 instead. Unlike held values, these are never shown,
+        # so they outlive outages and offline devices.
+        self._counted: dict[tuple[str, str], Counted] = {}
+        self._zero_since: dict[tuple[str, str], datetime] = {}
         # The first year with statistics; None until station info was read.
         self._first_year: int | None = None
         self._write_locks: dict[str, asyncio.Lock] = {}
@@ -515,7 +548,9 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
             values = await self._async_optional(
                 "telemetry", self.client.async_get_telemetry(self.station_id, device)
             )
-            if (held := self._hold_factors("telemetry", device.sn, values)) is not None:
+            if (
+                held := self._hold_factors(now, "telemetry", device.sn, values)
+            ) is not None:
                 telemetry[device.sn] = held
             values = await self._async_optional(
                 "counters", self.client.async_get_counters(self.station_id, device)
@@ -526,7 +561,9 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
                     values,
                     previous.counters.get(device.sn) if previous else None,
                 )
-            if (held := self._hold_factors("counters", device.sn, values)) is not None:
+            if (
+                held := self._hold_factors(now, "counters", device.sn, values)
+            ) is not None:
                 counters[device.sn] = held
 
         data = StationData(
@@ -586,9 +623,15 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         return last
 
     def _hold_factors(
-        self, source: str, sn: str, values: dict[str, FactorValue] | None
+        self,
+        now: datetime,
+        source: str,
+        sn: str,
+        values: dict[str, FactorValue] | None,
     ) -> dict[str, FactorValue] | None:
         """Fill in factors that SEMS+ left out of one answer, or a failed answer."""
+        if values is not None:
+            values = self._drop_false_zeros(now, sn, values)
         known = self._factors.setdefault((source, sn), set())
         known.update(values or ())
         held = {
@@ -598,6 +641,63 @@ class SemsPlusStationCoordinator(DataUpdateCoordinator[StationData]):
         if values is None and all(value is None for value in held.values()):
             return None
         return held
+
+    def _drop_false_zeros(
+        self, now: datetime, sn: str, values: dict[str, FactorValue]
+    ) -> dict[str, FactorValue]:
+        """Treat a counter that falls to 0 within its period as left out.
+
+        SEMS+ now and then answers 0 for a device's counters and the right
+        values again minutes later. Statistics count that as a reset followed by
+        everything the counter holds. After a real reset the counter is taken
+        over once it is above 0 again, so nothing it counts is lost.
+        """
+        checked = dict(values)
+        for factor, value in values.items():
+            if not is_counter_factor(factor) or not isinstance(value, float):
+                continue
+            key = (sn, factor)
+            counted = self._counted.get(key)
+            if value:
+                self._zero_since.pop(key, None)
+                # Yesterday's value, still served after midnight, stays
+                # yesterday's, so the reset that follows is let through.
+                if counted is None or counted.value != value:
+                    self._counted[key] = Counted(value, now.date())
+                continue
+            if counted is None or not _same_period(factor, counted.day, now.date()):
+                continue
+            since = self._zero_since.setdefault(key, now)
+            if not factor.endswith(_LIFETIME_SUFFIX) and now - since >= MAX_FALSE_ZERO:
+                # The station's day or week may not end when ours does.
+                del self._counted[key], self._zero_since[key]
+                continue
+            checked[factor] = None
+        return checked
+
+    def counted(self, sn: str, factor: str) -> Counted | None:
+        """What a counter last counted, to remember across a restart."""
+        return self._counted.get((sn, factor))
+
+    @callback
+    def async_restore_counted(
+        self, source: str, sn: str, factor: str, counted: Counted
+    ) -> None:
+        """Take over what a counter had counted before a restart.
+
+        The first poll ran before this was known, so a false 0 is withdrawn.
+        """
+        current = self._counted.get((sn, factor))
+        # An unchanged value keeps the day it was first seen.
+        if current is not None and current.value != counted.value:
+            return
+        self._counted[(sn, factor)] = counted
+        values = getattr(self.data, source).get(sn, {})
+        if values.get(factor) == 0 and _same_period(
+            factor, counted.day, dt_util.now().date()
+        ):
+            values[factor] = None
+            self._held.pop((source, sn, factor), None)
 
     def _forget_factors(self, sn: str) -> None:
         """Drop the values of a device that is gone, so none return when it does."""

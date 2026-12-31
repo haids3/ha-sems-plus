@@ -30,12 +30,18 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.helpers.typing import StateType
 
 from . import SemsPlusConfigEntry
 from .const import DEVICE_STATUS, DEVICE_STATUS_OFFLINE, DOMAIN, STATION_STATUS
 from .control import TouSlotEntity
-from .coordinator import SemsPlusStationCoordinator, StationData
+from .coordinator import (
+    Counted,
+    SemsPlusStationCoordinator,
+    StationData,
+    is_counter_factor,
+)
 from .entity import (
     SemsPlusEntity,
     async_add_station_entities,
@@ -565,7 +571,12 @@ def _build(coordinator: SemsPlusStationCoordinator) -> Iterator[SemsPlusEntity]:
             ) is not None or registry.async_get_entity_id(
                 SENSOR_DOMAIN, DOMAIN, f"{device.sn}-{description.key}"
             ):
-                yield DeviceSensor(coordinator, device, description)
+                sensor = (
+                    CounterSensor
+                    if is_counter_factor(description.factor)
+                    else DeviceSensor
+                )
+                yield sensor(coordinator, device, description)
 
 
 class StationSensor(SemsPlusEntity, SensorEntity):
@@ -839,3 +850,35 @@ class DeviceSensor(_DeviceEntity, SensorEntity):
         if not isinstance(value, float):
             return None
         return -value if self.entity_description.negate else value
+
+
+class CounterSensor(DeviceSensor, RestoreEntity):
+    """A counter, which remembers what it had counted across restarts.
+
+    Without that, a false 0 in the first answer after one would be recorded.
+    """
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (extra := await self.async_get_last_extra_data()) is None:
+            return
+        try:
+            stored = extra.as_dict()
+            counted = Counted(float(stored["value"]), date.fromisoformat(stored["day"]))
+        except KeyError, TypeError, ValueError:
+            return
+        self.coordinator.async_restore_counted(
+            self.entity_description.source,
+            self._sn,
+            self.entity_description.factor,
+            counted,
+        )
+
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData | None:
+        counted = self.coordinator.counted(self._sn, self.entity_description.factor)
+        if counted is None:
+            return None
+        return RestoredExtraData(
+            {"value": counted.value, "day": counted.day.isoformat()}
+        )

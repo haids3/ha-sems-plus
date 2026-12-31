@@ -174,6 +174,18 @@ installations by deleting and re-adding the entry. Use the entity table's
 - **Values go missing for a poll.** SEMS+ leaves out single factors, or fails
   one request of a poll. The last value is kept for `MAX_HELD_POLLS` polls, as
   after a failed poll; a value still missing then is unknown.
+- **Counters read 0 for minutes at a time.** SEMS+ sometimes answers `"0"` for
+  a device's energy counters, today's and lifetime alike, and the right values
+  again up to about ten minutes later, often mixed with left-out ones (Dec 30
+  2026, 23 times in one evening on one meter; the battery and inverter did it
+  too, not always on the same poll). The client passes on what SEMS+ says: it
+  never turns a missing value into 0. A `total_increasing` sensor would record
+  the whole reading again on each return, so a counter that falls to 0 within
+  its own day, week, month or year (lifetime: ever) counts as left out. Once
+  above 0 any value is taken over, so a real reset loses nothing. A period
+  counter still at 0 after `MAX_FALSE_ZERO` is believed, in case the station's
+  day does not end when Home Assistant's does. What each counter last counted is
+  restored after a restart.
 - **pGrid is positive while exporting.** The client negates it so
   `PowerFlow.grid` is import-positive, as Home Assistant expects. The earlier
   API notes had this backwards; a day of 1-minute history settled it.

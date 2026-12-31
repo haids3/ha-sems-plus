@@ -16,6 +16,9 @@ MIN_SCAN_INTERVAL: Final = 30
 # SEMS+ times out or answers 5xx several times a day. Entities keep their last
 # values through this many failed polls in a row before going unavailable.
 MAX_HELD_POLLS: Final = 4
+# SEMS+ answers 0 for energy counters for up to about ten minutes at a time. A
+# period counter still at 0 after this long is believed, whatever the clock says.
+MAX_FALSE_ZERO: Final = timedelta(minutes=30)
 # Consecutive failures of one optional request before it is logged as a warning.
 OPTIONAL_FAILURES_BEFORE_WARNING: Final = 3
 
