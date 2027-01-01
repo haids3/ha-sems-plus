@@ -347,6 +347,9 @@ METER_SENSORS: list[DeviceSensorDescription] = [
     _energy("export_total", "proGridStatsTotal", translation_key="export_total"),
     # Reported by a meter on a third-party PV inverter's output (Meter 2).
     _energy("pv_energy_today", "proPvStatsToday", translation_key="pv_energy_today"),
+    _energy("pv_energy_week", "proPvStatsWeek", translation_key="pv_energy_week"),
+    _energy("pv_energy_month", "proPvStatsMonth", translation_key="pv_energy_month"),
+    _energy("pv_energy_year", "proPvStatsYear", translation_key="pv_energy_year"),
     _energy("pv_energy_total", "proPvStatsTotal", translation_key="pv_energy_total"),
 ]
 

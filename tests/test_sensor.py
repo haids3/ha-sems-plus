@@ -131,12 +131,15 @@ async def test_pv_meter_reports_pv_energy(
 
     await setup_integration(hass, mock_config_entry)
 
-    assert hass.states.get("sensor.sems_plus_test_meter_2_pv_energy_today").state == (
-        "14.68"
-    )
-    assert hass.states.get("sensor.sems_plus_test_meter_2_pv_energy_total").state == (
-        "1234.5"
-    )
+    for key, value in (
+        ("today", "14.68"),
+        ("week", "122.63"),
+        ("month", "15.59"),
+        ("year", "15.59"),
+        ("total", "1234.5"),
+    ):
+        entity_id = f"sensor.sems_plus_test_meter_2_pv_energy_{key}"
+        assert hass.states.get(entity_id).state == value
     assert hass.states.get("sensor.sems_plus_test_meter_1_pv_energy_today") is None
     assert hass.states.get("sensor.sems_plus_test_meter_2_import_today") is None
 

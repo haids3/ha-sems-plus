@@ -11,6 +11,39 @@
   ]
  },
  {
+  "code": "telecounting_week",
+  "alias": "week",
+  "factors": [
+   {
+    "code": "proPvStatsWeek",
+    "data": "122.63",
+    "dataType": "NUMERIC"
+   }
+  ]
+ },
+ {
+  "code": "telecounting_month",
+  "alias": "month",
+  "factors": [
+   {
+    "code": "proPvStatsMonth",
+    "data": "15.59",
+    "dataType": "NUMERIC"
+   }
+  ]
+ },
+ {
+  "code": "telecounting_year",
+  "alias": "year",
+  "factors": [
+   {
+    "code": "proPvStatsYear",
+    "data": "15.59",
+    "dataType": "NUMERIC"
+   }
+  ]
+ },
+ {
   "code": "telecounting_lifetime",
   "alias": "total",
   "factors": [
