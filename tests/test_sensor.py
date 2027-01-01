@@ -13,9 +13,11 @@ from pytest_homeassistant_custom_component.common import (
 )
 from sems_plus_client import (
     Device,
+    DeviceType,
     ForceUpgradeStatus,
     SemsPlusApiError,
     StationStatistics,
+    parse_factors,
 )
 from syrupy.assertion import SnapshotAssertion
 
@@ -25,6 +27,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from . import setup_integration
+from .conftest import INVERTER_SN, load_fixture
 
 
 @pytest.mark.usefixtures("mock_client", "entity_registry_enabled_by_default")
@@ -99,6 +102,43 @@ async def test_station_import_export_without_a_meter(
     assert hass.states.get("sensor.sems_plus_test_export_total").state == "2500.0"
     # The All-in-One still reports production, so the station does not.
     assert hass.states.get("sensor.sems_plus_test_production_today") is None
+
+
+async def test_pv_meter_reports_pv_energy(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: MagicMock,
+) -> None:
+    """A meter on a third-party PV inverter gets PV energy, the grid meter not."""
+    pv_meter = Device(
+        sn="VD3001GW0000SN000TEST1",
+        name="Meter 2",
+        device_type=DeviceType.SMART_METER,
+        status=1,
+        parent_sn=INVERTER_SN,
+        subtype="7",
+    )
+    mock_client.async_get_devices.return_value.append(pv_meter)
+    counters = mock_client.async_get_counters.side_effect
+    pv_counters = parse_factors(load_fixture("counters_pv_meter"))
+
+    async def get_counters(station_id: str, device: Device) -> dict[str, object]:
+        if device.sn == pv_meter.sn:
+            return pv_counters
+        return await counters(station_id, device)
+
+    mock_client.async_get_counters.side_effect = get_counters
+
+    await setup_integration(hass, mock_config_entry)
+
+    assert hass.states.get("sensor.sems_plus_test_meter_2_pv_energy_today").state == (
+        "14.68"
+    )
+    assert hass.states.get("sensor.sems_plus_test_meter_2_pv_energy_total").state == (
+        "1234.5"
+    )
+    assert hass.states.get("sensor.sems_plus_test_meter_1_pv_energy_today") is None
+    assert hass.states.get("sensor.sems_plus_test_meter_2_import_today") is None
 
 
 async def test_lifetime_totals_are_summed_per_year(

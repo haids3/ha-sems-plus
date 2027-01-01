@@ -345,6 +345,9 @@ METER_SENSORS: list[DeviceSensorDescription] = [
     _energy("import_total", "proPurchaseStatsTotal", translation_key="import_total"),
     _energy("export_today", "proGridStatsToday", translation_key="export_today"),
     _energy("export_total", "proGridStatsTotal", translation_key="export_total"),
+    # Reported by a meter on a third-party PV inverter's output (Meter 2).
+    _energy("pv_energy_today", "proPvStatsToday", translation_key="pv_energy_today"),
+    _energy("pv_energy_total", "proPvStatsTotal", translation_key="pv_energy_total"),
 ]
 
 DEVICE_SENSORS: dict[str, list[DeviceSensorDescription]] = {

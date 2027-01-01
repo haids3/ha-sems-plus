@@ -1,0 +1,24 @@
+[
+ {
+  "code": "telecounting_today",
+  "alias": "day",
+  "factors": [
+   {
+    "code": "proPvStatsToday",
+    "data": "14.68",
+    "dataType": "NUMERIC"
+   }
+  ]
+ },
+ {
+  "code": "telecounting_lifetime",
+  "alias": "total",
+  "factors": [
+   {
+    "code": "proPvStatsTotal",
+    "data": "1234.5",
+    "dataType": "NUMERIC"
+   }
+  ]
+ }
+]
