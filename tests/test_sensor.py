@@ -145,6 +145,9 @@ async def test_generation_meter_reports_power_and_generation(
         assert state.attributes["friendly_name"] == f"Meter 2 {name}"
     assert hass.states.get("sensor.sems_plus_test_meter_1_pv_energy_today") is None
     assert hass.states.get("sensor.sems_plus_test_meter_2_import_today") is None
+    # Still one grid meter, so the station does not repeat its import and export.
+    assert hass.states.get("sensor.sems_plus_test_import_total") is None
+    assert hass.states.get("sensor.sems_plus_test_export_total") is None
     # The grid meter keeps its export-positive power shown import-positive.
     assert hass.states.get("sensor.sems_plus_test_meter_1_power") is not None
 

@@ -440,7 +440,15 @@ def _device_count(*device_types: str) -> Callable[[StationData], int]:
 
 
 _inverter_count = _device_count(DeviceType.INVERTER, DeviceType.ALL_IN_ONE)
-_meter_count = _device_count(DeviceType.SMART_METER)
+
+
+def _meter_count(data: StationData) -> int:
+    """Grid meters; a generation meter does not report import or export."""
+    return sum(
+        device.device_type == DeviceType.SMART_METER
+        and not _is_generation_meter(device)
+        for device in data.devices.values()
+    )
 
 
 def _station_energy(
