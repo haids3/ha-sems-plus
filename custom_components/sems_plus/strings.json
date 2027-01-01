@@ -315,6 +315,21 @@
       "pv_energy_total": {
         "name": "PV energy total"
       },
+      "generation_today": {
+        "name": "Generation today"
+      },
+      "generation_week": {
+        "name": "Generation this week"
+      },
+      "generation_month": {
+        "name": "Generation this month"
+      },
+      "generation_year": {
+        "name": "Generation this year"
+      },
+      "generation_total": {
+        "name": "Generation total"
+      },
       "state_of_health": {
         "name": "State of health"
       },

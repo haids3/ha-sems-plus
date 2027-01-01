@@ -53,7 +53,7 @@ Each station appears as its own entry under the account, with its devices
   - *Grid consumption:* smart meter **Import total**
   - *Return to grid:* smart meter **Export total**
   - *Solar production:* inverter **PV energy total**, and for a third-party
-    inverter its smart meter's **PV energy total**
+    inverter its smart meter's **Generation total**
   - *Home battery storage:* inverter **Battery charge total** and
     **Battery discharge total**
 
@@ -127,8 +127,8 @@ temperatures and voltages, charge and discharge limits, energy counters, model
 and a **Firmware** (BMS) sensor.
 
 **Smart meter:** power, per-phase power, voltage and current, power factor,
-frequency, and import and export energy; a meter on a third-party PV
-inverter reports PV energy instead.
+frequency, and import and export energy; a meter on a third-party
+inverter's output reports its power and generation energy instead.
 
 **Battery system** (with controls allowed): **Immediate charging** switch, end
 SOC and charge power.

@@ -1,5 +1,6 @@
 """Snapshot tests for the GoodWe SEMS+ read-only entities."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
@@ -104,13 +105,13 @@ async def test_station_import_export_without_a_meter(
     assert hass.states.get("sensor.sems_plus_test_production_today") is None
 
 
-async def test_pv_meter_reports_pv_energy(
+async def test_generation_meter_reports_power_and_generation(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_client: MagicMock,
 ) -> None:
-    """A meter on a third-party PV inverter gets PV energy, the grid meter not."""
-    pv_meter = Device(
+    """A meter on a third-party inverter's output reports what it delivers."""
+    generation_meter = Device(
         sn="VD3001GW0000SN000TEST1",
         name="Meter 2",
         device_type=DeviceType.SMART_METER,
@@ -118,30 +119,53 @@ async def test_pv_meter_reports_pv_energy(
         parent_sn=INVERTER_SN,
         subtype="7",
     )
-    mock_client.async_get_devices.return_value.append(pv_meter)
-    counters = mock_client.async_get_counters.side_effect
-    pv_counters = parse_factors(load_fixture("counters_pv_meter"))
-
-    async def get_counters(station_id: str, device: Device) -> dict[str, object]:
-        if device.sn == pv_meter.sn:
-            return pv_counters
-        return await counters(station_id, device)
-
-    mock_client.async_get_counters.side_effect = get_counters
+    mock_client.async_get_devices.return_value.append(generation_meter)
+    for method, fixture in (
+        (mock_client.async_get_telemetry, [_PAC_GROUP]),
+        (mock_client.async_get_counters, load_fixture("counters_pv_meter")),
+    ):
+        method.side_effect = _with_device(
+            method.side_effect, generation_meter.sn, parse_factors(fixture)
+        )
 
     await setup_integration(hass, mock_config_entry)
 
-    for key, value in (
-        ("today", "14.68"),
-        ("week", "122.63"),
-        ("month", "15.59"),
-        ("year", "15.59"),
-        ("total", "1234.5"),
+    power = hass.states.get("sensor.sems_plus_test_meter_2_power")
+    assert power.state == "2.518"
+    assert power.attributes["friendly_name"] == "Meter 2"
+    for key, name, value in (
+        ("today", "Generation today", "14.68"),
+        ("week", "Generation this week", "122.63"),
+        ("month", "Generation this month", "15.59"),
+        ("year", "Generation this year", "15.59"),
+        ("total", "Generation total", "1234.5"),
     ):
-        entity_id = f"sensor.sems_plus_test_meter_2_pv_energy_{key}"
-        assert hass.states.get(entity_id).state == value
+        state = hass.states.get(f"sensor.sems_plus_test_meter_2_pv_energy_{key}")
+        assert state.state == value
+        assert state.attributes["friendly_name"] == f"Meter 2 {name}"
     assert hass.states.get("sensor.sems_plus_test_meter_1_pv_energy_today") is None
     assert hass.states.get("sensor.sems_plus_test_meter_2_import_today") is None
+    # The grid meter keeps its export-positive power shown import-positive.
+    assert hass.states.get("sensor.sems_plus_test_meter_1_power") is not None
+
+
+_PAC_GROUP = {
+    "code": "runtime",
+    "factors": [{"code": "pAc", "data": "2.518", "dataType": "NUMERIC"}],
+}
+
+
+def _with_device(
+    get: Callable[..., Awaitable[dict[str, object]]],
+    sn: str,
+    values: dict[str, object],
+) -> Callable[..., Awaitable[dict[str, object]]]:
+    async def wrapped(station_id: str, device: Device) -> dict[str, object]:
+        if device.sn == sn:
+            return values
+        return await get(station_id, device)
+
+    return wrapped
 
 
 async def test_lifetime_totals_are_summed_per_year(

@@ -53,6 +53,8 @@ from .entity import (
 PARALLEL_UPDATES = 0
 
 _PHASES = ("A", "B", "C")
+# A meter on a third-party inverter's AC output (SEMS+ "Meter 2").
+_GENERATION_METER_SUBTYPE = "7"
 _PV_STRINGS = range(1, 5)
 
 
@@ -74,6 +76,7 @@ class DeviceSensorDescription(SensorEntityDescription):
     factor: str
     source: Literal["telemetry", "counters"] = "telemetry"
     negate: bool = False
+    device_fn: Callable[[Device], bool] = lambda device: True
 
 
 def _power(key: str, factor: str, **kwargs: Any) -> DeviceSensorDescription:
@@ -318,10 +321,23 @@ BATTERY_RACK_SENSORS: list[DeviceSensorDescription] = [
     *_battery_energy(),
 ]
 
+
+def _is_generation_meter(device: Device) -> bool:
+    return device.subtype == _GENERATION_METER_SUBTYPE
+
+
 METER_SENSORS: list[DeviceSensorDescription] = [
     # SEMS+ reports meter power export-positive; shown import-positive, like
     # the station's grid power.
-    _power("power", "totalPac", name=None, negate=True),
+    _power(
+        "power",
+        "totalPac",
+        name=None,
+        negate=True,
+        device_fn=lambda device: not _is_generation_meter(device),
+    ),
+    # A generation meter reports only `pAc`, positive while generating.
+    _power("power", "pAc", name=None, device_fn=_is_generation_meter),
     *(
         replace(description, negate=True)
         for description in _phase_sensors(_power, "power", "pAc")
@@ -345,12 +361,15 @@ METER_SENSORS: list[DeviceSensorDescription] = [
     _energy("import_total", "proPurchaseStatsTotal", translation_key="import_total"),
     _energy("export_today", "proGridStatsToday", translation_key="export_today"),
     _energy("export_total", "proGridStatsTotal", translation_key="export_total"),
-    # Reported by a meter on a third-party PV inverter's output (Meter 2).
-    _energy("pv_energy_today", "proPvStatsToday", translation_key="pv_energy_today"),
-    _energy("pv_energy_week", "proPvStatsWeek", translation_key="pv_energy_week"),
-    _energy("pv_energy_month", "proPvStatsMonth", translation_key="pv_energy_month"),
-    _energy("pv_energy_year", "proPvStatsYear", translation_key="pv_energy_year"),
-    _energy("pv_energy_total", "proPvStatsTotal", translation_key="pv_energy_total"),
+    # Reported by a generation meter; keyed like an inverter's PV energy.
+    *(
+        _energy(
+            f"pv_energy_{period}",
+            f"proPvStats{period.capitalize()}",
+            translation_key=f"generation_{period}",
+        )
+        for period in ("today", "week", "month", "year", "total")
+    ),
 ]
 
 DEVICE_SENSORS: dict[str, list[DeviceSensorDescription]] = {
@@ -567,6 +586,8 @@ def _build(coordinator: SemsPlusStationCoordinator) -> Iterator[SemsPlusEntity]:
         if (info := data.information.get(device.sn)) and info.on_grid is not None:
             yield GridStatusSensor(coordinator, device)
         for description in DEVICE_SENSORS.get(device.device_type, []):
+            if not description.device_fn(device):
+                continue
             values = getattr(data, description.source).get(device.sn, {})
             # Devices list factors they never fill (a meter's phase voltage),
             # so wait for a value before creating the sensor. SEMS+ often
